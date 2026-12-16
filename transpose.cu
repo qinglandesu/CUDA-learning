@@ -15,6 +15,8 @@ __global__ void copy(const real *A, real *B, const int N);
 __global__ void transpose1(const real *A, real *B, const int N);
 __global__ void transpose2(const real *A, real *B, const int N);
 __global__ void transpose3(const real *A, real *B, const int N);
+__global__ void transpose_shared1(const real *A, real *B, const int N);
+__global__ void transpose_shared2(const real *A, real *B, const int N);
 void timing(const real *d_A, real *d_B, const int N, const int task);
 void print_matrix(const int N, const real *A);
 void check_copy(const real *A, const real *B, const int N);
@@ -63,6 +65,16 @@ int main(int argc, char **argv)
 
     printf("\ntranspose with coalesced write and __ldg read:\n");
     timing(d_A, d_B, N, 3);
+    CHECK(cudaMemcpy(h_B, d_B, M, cudaMemcpyDeviceToHost));
+    check_transpose(h_A, h_B, N);
+
+    printf("\ntranspose with shared memory bank conflict:\n");
+    timing(d_A, d_B, N, 4);
+    CHECK(cudaMemcpy(h_B, d_B, M, cudaMemcpyDeviceToHost));
+    check_transpose(h_A, h_B, N);
+
+    printf("\ntranspose without shared memory bank conflict:\n");
+    timing(d_A, d_B, N, 5);
     CHECK(cudaMemcpy(h_B, d_B, M, cudaMemcpyDeviceToHost));
     check_transpose(h_A, h_B, N);
 
@@ -157,6 +169,12 @@ void timing(const real *d_A, real *d_B, const int N, const int task){
             case 3:
                 transpose3<<<grid_size, block_size>>>(d_A, d_B, N);
                 break;
+            case 4:
+                transpose_shared1<<<grid_size, block_size>>>(d_A, d_B, N);
+                break;
+            case 5:
+                transpose_shared2<<<grid_size, block_size>>>(d_A, d_B, N);
+                break;
             default:
                 printf("Error: wrong task\n");
                 exit(1);
@@ -225,5 +243,51 @@ __global__ void transpose3(const real *A, real *B, const int N){
     int idxB = ny * N + nx;
     if(nx < N && ny < N){
         B[idxB] = __ldg(&A[idxA]);
+    }
+}
+
+__global__ void transpose_shared1(const real *A, real *B, const int N){
+    // 这里TILE_DIM=32，写B的时候同一个warp访问S + (tidx * 32 + tidy)间隔32，属于同一个bank，有32-way bank conflict
+    __shared__ real S[TILE_DIM][TILE_DIM];
+    int bx = blockIdx.x * blockDim.x;
+    int by = blockIdx.y * blockDim.y;
+    int tidx = threadIdx.x;
+    int tidy = threadIdx.y;
+    int nx = bx + tidx;
+    int ny = by + tidy;
+    int idx = ny * N + nx;
+    if(nx < N && ny < N){
+        S[tidy][tidx] = A[idx];
+    }
+    __syncthreads();
+
+    nx = by + tidx;
+    ny = bx + tidy;
+    idx = ny * N + nx;
+    if(nx < N && ny < N){
+        B[idx] = S[tidx][tidy];
+    }
+}
+
+__global__ void transpose_shared2(const real *A, real *B, const int N){
+    // 加上padding之后，同一个warp访问S + (tidx * 33 + tidy)间隔33，分到不同bank里面，没有冲突
+    __shared__ real S[TILE_DIM][TILE_DIM + 1];
+    int bx = blockIdx.x * blockDim.x;
+    int by = blockIdx.y * blockDim.y;
+    int tidx = threadIdx.x;
+    int tidy = threadIdx.y;
+    int nx = bx + tidx;
+    int ny = by + tidy;
+    int idx = ny * N + nx;
+    if(nx < N && ny < N){
+        S[tidy][tidx] = A[idx];
+    }
+    __syncthreads();
+
+    nx = by + tidx;
+    ny = bx + tidy;
+    idx = ny * N + nx;
+    if(nx < N && ny < N){
+        B[idx] = S[tidx][tidy];
     }
 }
