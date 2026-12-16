@@ -1,4 +1,4 @@
-#include <stdio.h>
+﻿#include <stdio.h>
 #include <math.h>
 #include "error.cuh"
 
@@ -11,18 +11,19 @@
 const int NUM_REPEATS = 10;
 const int N = 100000000;
 const int M = sizeof(real) * N;
-const int BLOCK_SIZE = 256;
+const int BLOCK_SIZE = 128;
 const int GRID_SIZE = (N + BLOCK_SIZE - 1) / BLOCK_SIZE;
 void timing_cpu(const real *x, const int N);
 real reduce_cpu(const real *x, const int N);
-void timing_gpu(real *h_x, real *d_x, const int method);
-void timing_gpu_kernel(const real *h_x, real *d_x, const int method);
-void launch_reduce(real *d_x, real *d_y, int method);
-real reduce(real *d_x, const int method);
-void __global__ reduce_global(real *d_x, real *d_y);
-void __global__ reduce_shared(real *d_x, real *d_y);
-void __global__ reduce_dynamic(real *d_x, real *d_y);
-void __global__ reduce_shared_register(const real *d_x, real *d_y);
+void timing_gpu(real *h_x, real *d_x, const int N, const int method);
+void timing_gpu_kernel(const real *h_x, real *d_x, const int N, const int method);
+void launch_reduce(real *d_x, real *d_y, const int N, int method);
+real reduce(real *d_x, const int N, const int method);
+void __global__ reduce_global(real *d_x, real *d_y, const int N);
+void __global__ reduce_shared(real *d_x, real *d_y, const int N);
+void __global__ reduce_dynamic(real *d_x, real *d_y, const int N);
+void __global__ reduce_shared_register(const real *d_x, real *d_y, const int N);
+void __global__ reduce_atomic(const real *d_x, real *d_y, const int N);
 
 int main(void)
 {
@@ -39,23 +40,27 @@ int main(void)
 
     // printf("\nTiming GPU:\n");
     // printf("\nUsing global memory only:\n");
-    // timing_gpu(h_x, d_x, 0);
+    // timing_gpu(h_x, d_x, N, 0);
     // printf("\nUsing static shared memory:\n");
-    // timing_gpu(h_x, d_x, 1);
+    // timing_gpu(h_x, d_x, N, 1);
     // printf("\nUsing dynamic shared memory:\n");
-    // timing_gpu(h_x, d_x, 2);
+    // timing_gpu(h_x, d_x, N, 2);
     // printf("\nUsing shared memory + registers:\n");
-    // timing_gpu(h_x, d_x, 3);
+    // timing_gpu(h_x, d_x, N, 3);
+    // printf("\nUsing atomic add:\n");
+    // timing_gpu(h_x, d_x, N, 4);
 
     printf("\nTiming GPU kernels only:\n");
     printf("\nUsing global memory only:\n");
-    timing_gpu_kernel(h_x, d_x, 0);
+    timing_gpu_kernel(h_x, d_x, N, 0);
     printf("\nUsing static shared memory:\n");
-    timing_gpu_kernel(h_x, d_x, 1);
+    timing_gpu_kernel(h_x, d_x, N, 1);
     printf("\nUsing dynamic shared memory:\n");
-    timing_gpu_kernel(h_x, d_x, 2);
+    timing_gpu_kernel(h_x, d_x, N, 2);
     printf("\nUsing shared memory + registers:\n");
-    timing_gpu_kernel(h_x, d_x, 3);
+    timing_gpu_kernel(h_x, d_x, N, 3);
+    printf("\nUsing atomic add:\n");
+    timing_gpu_kernel(h_x, d_x, N, 4);
 
     free(h_x);
     CHECK(cudaFree(d_x));
@@ -93,7 +98,7 @@ void timing_cpu(const real *x, const int N){
 
     printf("sum = %f.\n", sum);
     float t_ave = t_sum / NUM_REPEATS;
-    float t_err = sqrt(t2_sum / NUM_REPEATS - t_ave * t_ave);
+    float t_err = sqrt(fmaxf(0.0f, t2_sum / NUM_REPEATS - t_ave * t_ave));
     printf("Time = %g +- %g ms.\n", t_ave, t_err);
 }
 
@@ -106,7 +111,7 @@ real reduce_cpu(const real *x, const int N){
     return sum;
 }
 
-void __global__ reduce_global(real *d_x, real *d_y){
+void __global__ reduce_global(real *d_x, real *d_y, const int N){
     int tid = threadIdx.x;
     int bid = blockIdx.x;
     int start = bid * blockDim.x;
@@ -127,7 +132,7 @@ void __global__ reduce_global(real *d_x, real *d_y){
     }
 }
 
-void __global__ reduce_shared(real *d_x, real *d_y){
+void __global__ reduce_shared(real *d_x, real *d_y, const int N){
     int tid = threadIdx.x;
     int bid = blockIdx.x;
     int start = bid * blockDim.x;
@@ -141,6 +146,11 @@ void __global__ reduce_shared(real *d_x, real *d_y){
             s_y[tid] += s_y[tid + offset];
         }
         __syncthreads();
+        // LDS    // 读取 s_y[tid]
+        // LDS    // 读取 s_y[tid + offset]
+        // FADD   // 加法
+        // STS    // 写回 s_y[tid]
+        // BAR    // 同步
     }
 
     if(tid == 0){
@@ -148,7 +158,7 @@ void __global__ reduce_shared(real *d_x, real *d_y){
     }
 }
 
-void __global__ reduce_dynamic(real *d_x, real *d_y){
+void __global__ reduce_dynamic(real *d_x, real *d_y, const int N){
     int tid = threadIdx.x;
     int bid = blockIdx.x;
     int start = bid * blockDim.x;
@@ -169,7 +179,7 @@ void __global__ reduce_dynamic(real *d_x, real *d_y){
     }
 }
 
-void __global__ reduce_shared_register(const real *d_x, real *d_y){
+void __global__ reduce_shared_register(const real *d_x, real *d_y, const int N){
     int tid = threadIdx.x;
     int bid = blockIdx.x;
     int idx = bid * blockDim.x + tid;
@@ -186,6 +196,11 @@ void __global__ reduce_shared_register(const real *d_x, real *d_y){
             s_y[tid] = val;
         }
         __syncthreads();
+        // 利用寄存器 val 省去读取 s_y[tid] 这一步
+        // LDS    // 读取 s_y[tid + offset]
+        // FADD   // 加法
+        // STS    // 写回 s_y[tid]
+        // BAR    // 同步
     }
 
     if(tid == 0){
@@ -193,7 +208,30 @@ void __global__ reduce_shared_register(const real *d_x, real *d_y){
     }
 }
 
-void timing_gpu(real *h_x, real *d_x, const int method){
+void __global__ reduce_atomic(const real *d_x, real *d_y, const int N){
+    int tid = threadIdx.x;
+    int bid = blockIdx.x;
+    int start = bid * blockDim.x;
+    int idx = start + tid;
+    extern __shared__ real s_y[];
+    real val = (idx < N) ? d_x[idx] : 0.0;
+    s_y[tid] = val;
+    __syncthreads();
+
+    for(int offset = blockDim.x >> 1; offset > 0; offset >>= 1){
+        if(tid < offset){
+            val += s_y[tid + offset];
+            s_y[tid] = val;
+        }
+        __syncthreads();
+    }
+
+    if(tid == 0){
+        atomicAdd(d_y, s_y[0]);
+    }
+}
+
+void timing_gpu(real *h_x, real *d_x, const int N, const int method){
     real sum = 0;
     float t_sum = 0;
     float t2_sum = 0;
@@ -206,7 +244,7 @@ void timing_gpu(real *h_x, real *d_x, const int method){
         CHECK(cudaEventRecord(start));
         cudaEventQuery(start);
 
-        sum = reduce(d_x, method);
+        sum = reduce(d_x, N, method);
 
         CHECK(cudaEventRecord(stop));
         CHECK(cudaEventSynchronize(stop));
@@ -225,69 +263,69 @@ void timing_gpu(real *h_x, real *d_x, const int method){
 
     printf("sum = %f.\n", sum);
     float t_ave = t_sum / NUM_REPEATS;
-    float t_err = sqrt(t2_sum / NUM_REPEATS - t_ave * t_ave);
+    float t_err = sqrt(fmaxf(0.0f, t2_sum / NUM_REPEATS - t_ave * t_ave));
     printf("Time = %g +- %g ms.\n", t_ave, t_err);
 }
 
-void launch_reduce(real *d_x, real *d_y, int method){
-    switch(method){
-        case 0:
-            reduce_global<<<GRID_SIZE, BLOCK_SIZE>>>(d_x, d_y);
-            break;
-        case 1:
-            reduce_shared<<<GRID_SIZE, BLOCK_SIZE>>>(d_x, d_y);
-            break;
-        case 2:
-            reduce_dynamic<<<GRID_SIZE, BLOCK_SIZE, BLOCK_SIZE * sizeof(real)>>>(d_x, d_y);
-            break;
-        case 3:
-            reduce_shared_register<<<GRID_SIZE, BLOCK_SIZE>>>(d_x, d_y);
-            break;
-        default:
-            printf("Error: wrong method\n");
-            exit(1);
+void timing_gpu_kernel(const real *h_x, real *d_x, const int N, const int method){
+    int ymem;
+    if(method == 4){ //atomic
+        ymem = sizeof(real);
     }
-}
-
-void timing_gpu_kernel(const real *h_x, real *d_x, const int method){
-    const size_t ymem = GRID_SIZE * sizeof(real);
+    else{
+        ymem = GRID_SIZE * sizeof(real);
+    }
+    real *h_y = (real *)malloc(ymem);
     real *d_y;
     CHECK(cudaMalloc(&d_y, ymem));
+
     cudaEvent_t start, stop;
     CHECK(cudaEventCreate(&start));
     CHECK(cudaEventCreate(&stop));
 
-    double t_sum = 0.0, t2_sum = 0.0;
+    CHECK(cudaMemcpy(d_x, h_x, M, cudaMemcpyHostToDevice));
+
+    float t_sum = 0.0, t2_sum = 0.0;
     for(int repeat = 0; repeat <= NUM_REPEATS; ++repeat){
         // reduce_global modifies d_x in place. Restore the input before timing.
-        CHECK(cudaMemcpy(d_x, h_x, M, cudaMemcpyHostToDevice));
+        if(method == 0 && repeat > 0){
+            CHECK(cudaMemcpy(d_x, h_x, M, cudaMemcpyHostToDevice));
+        }
+        if(method == 4){
+            CHECK(cudaMemset(d_y, 0, sizeof(real)));
+        }
 
         CHECK(cudaEventRecord(start));
-        launch_reduce(d_x, d_y, method);
+        launch_reduce(d_x, d_y, N, method);
         CHECK(cudaEventRecord(stop));
 
         CHECK(cudaGetLastError());
         CHECK(cudaEventSynchronize(stop));
         if(repeat == 0) continue;  // Warm-up
 
-        float ms;
-        CHECK(cudaEventElapsedTime(&ms, start, stop));
-        t_sum += ms;
-        t2_sum += (double)ms * ms;
+        float elapsed_time;
+        CHECK(cudaEventElapsedTime(&elapsed_time, start, stop));
+        // printf("Time = %g ms.\n", elapsed_time);
+        t_sum += elapsed_time;
+        t2_sum += elapsed_time * elapsed_time;
     }
 
     // Read back only the last run, outside the timed region.
-    real *h_y = (real *)malloc(ymem);
     CHECK(cudaMemcpy(h_y, d_y, ymem, cudaMemcpyDeviceToHost));
-    double sum = 0.0;
-    for(int n = 0; n < GRID_SIZE; ++n){
-        sum += h_y[n];
+    real sum = 0.0;
+    if(method == 4){
+        sum = h_y[0];
+    }
+    else{
+        for(int n = 0; n < GRID_SIZE; ++n){
+            sum += h_y[n];
+        }
     }
 
-    const double avg = t_sum / NUM_REPEATS;
-    const double stddev = sqrt(fmax(0.0, t2_sum / NUM_REPEATS - avg * avg));
     printf("sum = %f.\n", sum);
-    printf("Kernel time = %g +- %g ms.\n", avg, stddev);
+    float t_ave = t_sum / NUM_REPEATS;
+    float t_err = sqrt(fmaxf(0.0f, t2_sum / NUM_REPEATS - t_ave * t_ave));
+    printf("Kernel time = %g +- %g ms.\n", t_ave, t_err);
 
     free(h_y);
     CHECK(cudaEventDestroy(start));
@@ -295,19 +333,56 @@ void timing_gpu_kernel(const real *h_x, real *d_x, const int method){
     CHECK(cudaFree(d_y));
 }
 
-real reduce(real *d_x, const int method){
-    const size_t ymem = GRID_SIZE * sizeof(real);
+void launch_reduce(real *d_x, real *d_y, const int N, int method){
+    switch(method){
+        case 0:
+            reduce_global<<<GRID_SIZE, BLOCK_SIZE>>>(d_x, d_y, N);
+            break;
+        case 1:
+            reduce_shared<<<GRID_SIZE, BLOCK_SIZE>>>(d_x, d_y, N);
+            break;
+        case 2:
+            reduce_dynamic<<<GRID_SIZE, BLOCK_SIZE, BLOCK_SIZE * sizeof(real)>>>(d_x, d_y, N);
+            break;
+        case 3:
+            reduce_shared_register<<<GRID_SIZE, BLOCK_SIZE>>>(d_x, d_y, N);
+            break;
+        case 4:
+            reduce_atomic<<<GRID_SIZE, BLOCK_SIZE, BLOCK_SIZE * sizeof(real)>>>(d_x, d_y, N);
+            break;
+        default:
+            printf("Error: wrong method\n");
+            exit(1);
+    }
+}
+
+real reduce(real *d_x, const int N, const int method){
+    int ymem;
+    if(method == 4){ //atomic
+        ymem = sizeof(real);
+    }
+    else{
+        ymem = GRID_SIZE * sizeof(real);
+    }
     real *h_y = (real *)malloc(ymem);
     real *d_y;
     CHECK(cudaMalloc(&d_y, ymem));
+    if(method == 4){
+        CHECK(cudaMemset(d_y, 0, sizeof(real)));
+    }
 
-    launch_reduce(d_x, d_y, method);
+    launch_reduce(d_x, d_y, N, method);
     CHECK(cudaGetLastError());
 
     CHECK(cudaMemcpy(h_y, d_y, ymem, cudaMemcpyDeviceToHost));
     real result = 0.0;
-    for(int n = 0; n < GRID_SIZE; n++){
-        result += h_y[n];
+    if(method == 4){
+        result = h_y[0];
+    }
+    else{
+        for(int n = 0; n < GRID_SIZE; n++){
+            result += h_y[n];
+        }
     }
 
     free(h_y);
