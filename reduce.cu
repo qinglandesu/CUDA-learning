@@ -1,6 +1,8 @@
 ﻿#include <stdio.h>
 #include <math.h>
 #include "error.cuh"
+#include <cooperative_groups.h>
+using namespace cooperative_groups;
 
 #ifdef USE_DP
     typedef double real;
@@ -27,6 +29,7 @@ void __global__ reduce_atomic(const real *d_x, real *d_y, const int N);
 void __global__ reduce_syncwarp(const real *d_x, real *d_y, const int N);
 void __global__ reduce_shfl(const real *d_x, real *d_y, const int N);
 void __global__ reduce_shfl2(const real *d_x, real *d_y, const int N);
+void __global__ reduce_cp(const real *d_x, real *d_y, const int N);
 
 int main(void)
 {
@@ -54,10 +57,12 @@ int main(void)
     // timing_gpu(h_x, d_x, N, 4);
     // printf("\nusing syncwarp:\n");
     // timing_gpu(h_x, d_x, N, 5);
-    // printf("\nusing shuffle:\n");
-    // timing_gpu(h_x, d_x, N, 6);
+    printf("\nusing shuffle:\n");
+    timing_gpu(h_x, d_x, N, 6);
     // printf("\nusing shuffle 2:\n");
     // timing_gpu(h_x, d_x, N, 7);
+    printf("\nusing cooperative group:\n");
+    timing_gpu(h_x, d_x, N, 8);
 
     printf("\nTiming GPU kernels only:\n");
     printf("\nUsing global memory only:\n");
@@ -76,6 +81,8 @@ int main(void)
     timing_gpu_kernel(h_x, d_x, N, 6);
     printf("\nusing shuffle 2:\n");
     timing_gpu_kernel(h_x, d_x, N, 7);
+    printf("\nusing cooperative group:\n");
+    timing_gpu_kernel(h_x, d_x, N, 8);
 
     free(h_x);
     CHECK(cudaFree(d_x));
@@ -335,6 +342,34 @@ void __global__ reduce_shfl2(const real *d_x, real *d_y, const int N){
     }
 }
 
+void __global__ reduce_cp(const real *d_x, real *d_y, const int N){
+    int tid = threadIdx.x;
+    int bid = blockIdx.x;
+    int start = bid * blockDim.x;
+    int idx = start + tid;
+    extern __shared__ real s_y[];
+    real val = (idx < N) ? d_x[idx] : 0.0;
+    s_y[tid] = val;
+    __syncthreads();
+
+    for(int offset = blockDim.x >> 1; offset >= 32; offset >>= 1){
+        if(tid < offset){
+            val += s_y[tid + offset];
+            s_y[tid] = val;
+        }
+        __syncthreads();
+    }
+    thread_block_tile<32> group = tiled_partition<32>(this_thread_block());
+    if(tid < 32){
+        for(int offset = group.size() >> 1; offset > 0; offset >>= 1){
+            val += group.shfl_down(val, offset);
+        }
+    }
+    if(tid == 0){
+        atomicAdd(d_y, val);
+    }
+}
+
 void timing_gpu(real *h_x, real *d_x, const int N, const int method){
     real sum = 0;
     float t_sum = 0;
@@ -462,6 +497,9 @@ void launch_reduce(real *d_x, real *d_y, const int N, int method){
             break;
         case 7:
             reduce_shfl2<<<GRID_SIZE, BLOCK_SIZE>>>(d_x, d_y, N);
+            break;
+        case 8:
+            reduce_cp<<<GRID_SIZE, BLOCK_SIZE, BLOCK_SIZE * sizeof(real)>>>(d_x, d_y, N);
             break;
         default:
             printf("Error: wrong method\n");
