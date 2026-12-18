@@ -24,6 +24,9 @@ void __global__ reduce_shared(real *d_x, real *d_y, const int N);
 void __global__ reduce_dynamic(real *d_x, real *d_y, const int N);
 void __global__ reduce_shared_register(const real *d_x, real *d_y, const int N);
 void __global__ reduce_atomic(const real *d_x, real *d_y, const int N);
+void __global__ reduce_syncwarp(const real *d_x, real *d_y, const int N);
+void __global__ reduce_shfl(const real *d_x, real *d_y, const int N);
+void __global__ reduce_shfl2(const real *d_x, real *d_y, const int N);
 
 int main(void)
 {
@@ -49,6 +52,12 @@ int main(void)
     // timing_gpu(h_x, d_x, N, 3);
     // printf("\nUsing atomic add:\n");
     // timing_gpu(h_x, d_x, N, 4);
+    // printf("\nusing syncwarp:\n");
+    // timing_gpu(h_x, d_x, N, 5);
+    // printf("\nusing shuffle:\n");
+    // timing_gpu(h_x, d_x, N, 6);
+    // printf("\nusing shuffle 2:\n");
+    // timing_gpu(h_x, d_x, N, 7);
 
     printf("\nTiming GPU kernels only:\n");
     printf("\nUsing global memory only:\n");
@@ -61,6 +70,12 @@ int main(void)
     timing_gpu_kernel(h_x, d_x, N, 3);
     printf("\nUsing atomic add:\n");
     timing_gpu_kernel(h_x, d_x, N, 4);
+    printf("\nusing syncwarp:\n");
+    timing_gpu_kernel(h_x, d_x, N, 5);
+    printf("\nusing shuffle:\n");
+    timing_gpu_kernel(h_x, d_x, N, 6);
+    printf("\nusing shuffle 2:\n");
+    timing_gpu_kernel(h_x, d_x, N, 7);
 
     free(h_x);
     CHECK(cudaFree(d_x));
@@ -227,7 +242,96 @@ void __global__ reduce_atomic(const real *d_x, real *d_y, const int N){
     }
 
     if(tid == 0){
-        atomicAdd(d_y, s_y[0]);
+        atomicAdd(d_y, val);
+    }
+}
+
+void __global__ reduce_syncwarp(const real *d_x, real *d_y, const int N){
+    int tid = threadIdx.x;
+    int bid = blockIdx.x;
+    int start = bid * blockDim.x;
+    int idx = start + tid;
+    extern __shared__ real s_y[];
+    real val = (idx < N) ? d_x[idx] : 0.0;
+    s_y[tid] = val;
+    __syncthreads();
+
+    for(int offset = blockDim.x >> 1; offset >= 32; offset >>= 1){
+        if(tid < offset){
+            val += s_y[tid + offset];
+            s_y[tid] = val;
+        }
+        __syncthreads();
+    }
+    if(tid < 32){
+        for(int offset = 16; offset > 0; offset >>= 1){
+            if(tid < offset){
+                val += s_y[tid + offset];
+                s_y[tid] = val;
+            }
+            __syncwarp(); // unsigned mask = 0xffffffff
+        }
+    }
+    if(tid == 0){
+        atomicAdd(d_y, val);
+    }
+}
+
+void __global__ reduce_shfl(const real *d_x, real *d_y, const int N){
+    const unsigned FULL_MASK = 0xffffffff;
+    int tid = threadIdx.x;
+    int bid = blockIdx.x;
+    int start = bid * blockDim.x;
+    int idx = start + tid;
+    extern __shared__ real s_y[];
+    real val = (idx < N) ? d_x[idx] : 0.0;
+    s_y[tid] = val;
+    __syncthreads();
+
+    for(int offset = blockDim.x >> 1; offset >= 32; offset >>= 1){
+        if(tid < offset){
+            val += s_y[tid + offset];
+            s_y[tid] = val;
+        }
+        __syncthreads();
+    }
+    if(tid < 32){
+        for(int offset = 16; offset > 0; offset >>= 1){
+            val += __shfl_down_sync(FULL_MASK, val, offset);
+        }
+    }
+    if(tid == 0){
+        atomicAdd(d_y, val);
+    }
+}
+
+__device__ real warp_sum(real val){
+    const unsigned FULL_MASK = 0xffffffff;
+    for (int offset = 16; offset > 0; offset >>= 1)
+        val += __shfl_down_sync(FULL_MASK, val, offset);
+    return val;  // 只有 lane 0 持有整个 warp 的和
+}
+void __global__ reduce_shfl2(const real *d_x, real *d_y, const int N){
+    static_assert(BLOCK_SIZE % 32 == 0, "full warps required");
+    int tid = threadIdx.x;
+    int bid = blockIdx.x;
+    int start = bid * blockDim.x;
+    int idx = start + tid;
+    real val = (idx < N) ? d_x[idx] : real(0);
+
+    int lane = tid % 32;
+    int warp = tid / 32;
+    constexpr int NUM_WARPS = BLOCK_SIZE / 32;
+    __shared__ real partial[NUM_WARPS];
+
+    val = warp_sum(val);
+    if (lane == 0) partial[warp] = val;
+    __syncthreads();
+
+    if (warp == 0) {
+        val = (lane < NUM_WARPS) ? partial[lane] : real(0);
+        val = warp_sum(val);
+        if (lane == 0) atomicAdd(d_y, val);
     }
 }
 
@@ -269,7 +373,7 @@ void timing_gpu(real *h_x, real *d_x, const int N, const int method){
 
 void timing_gpu_kernel(const real *h_x, real *d_x, const int N, const int method){
     int ymem;
-    if(method == 4){ //atomic
+    if(method >= 4){ //atomic
         ymem = sizeof(real);
     }
     else{
@@ -291,7 +395,7 @@ void timing_gpu_kernel(const real *h_x, real *d_x, const int N, const int method
         if(method == 0 && repeat > 0){
             CHECK(cudaMemcpy(d_x, h_x, M, cudaMemcpyHostToDevice));
         }
-        if(method == 4){
+        if(method >= 4){
             CHECK(cudaMemset(d_y, 0, sizeof(real)));
         }
 
@@ -313,7 +417,7 @@ void timing_gpu_kernel(const real *h_x, real *d_x, const int N, const int method
     // Read back only the last run, outside the timed region.
     CHECK(cudaMemcpy(h_y, d_y, ymem, cudaMemcpyDeviceToHost));
     real sum = 0.0;
-    if(method == 4){
+    if(method >= 4){
         sum = h_y[0];
     }
     else{
@@ -350,6 +454,15 @@ void launch_reduce(real *d_x, real *d_y, const int N, int method){
         case 4:
             reduce_atomic<<<GRID_SIZE, BLOCK_SIZE, BLOCK_SIZE * sizeof(real)>>>(d_x, d_y, N);
             break;
+        case 5:
+            reduce_syncwarp<<<GRID_SIZE, BLOCK_SIZE, BLOCK_SIZE * sizeof(real)>>>(d_x, d_y, N);
+            break;
+        case 6:
+            reduce_shfl<<<GRID_SIZE, BLOCK_SIZE, BLOCK_SIZE * sizeof(real)>>>(d_x, d_y, N);
+            break;
+        case 7:
+            reduce_shfl2<<<GRID_SIZE, BLOCK_SIZE>>>(d_x, d_y, N);
+            break;
         default:
             printf("Error: wrong method\n");
             exit(1);
@@ -358,7 +471,7 @@ void launch_reduce(real *d_x, real *d_y, const int N, int method){
 
 real reduce(real *d_x, const int N, const int method){
     int ymem;
-    if(method == 4){ //atomic
+    if(method >= 4){ //atomic
         ymem = sizeof(real);
     }
     else{
@@ -367,7 +480,7 @@ real reduce(real *d_x, const int N, const int method){
     real *h_y = (real *)malloc(ymem);
     real *d_y;
     CHECK(cudaMalloc(&d_y, ymem));
-    if(method == 4){
+    if(method >= 4){
         CHECK(cudaMemset(d_y, 0, sizeof(real)));
     }
 
@@ -376,7 +489,7 @@ real reduce(real *d_x, const int N, const int method){
 
     CHECK(cudaMemcpy(h_y, d_y, ymem, cudaMemcpyDeviceToHost));
     real result = 0.0;
-    if(method == 4){
+    if(method >= 4){
         result = h_y[0];
     }
     else{
