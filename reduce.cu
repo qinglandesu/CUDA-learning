@@ -21,6 +21,7 @@ void timing_gpu(real *h_x, real *d_x, const int N, const int method);
 void timing_gpu_kernel(const real *h_x, real *d_x, const int N, const int method);
 void launch_reduce(real *d_x, real *d_y, const int N, int method);
 real reduce(real *d_x, const int N, const int method);
+real reduce_1(real *d_x, const int N, const int method);
 void __global__ reduce_global(real *d_x, real *d_y, const int N);
 void __global__ reduce_shared(real *d_x, real *d_y, const int N);
 void __global__ reduce_dynamic(real *d_x, real *d_y, const int N);
@@ -30,6 +31,7 @@ void __global__ reduce_syncwarp(const real *d_x, real *d_y, const int N);
 void __global__ reduce_shfl(const real *d_x, real *d_y, const int N);
 void __global__ reduce_shfl2(const real *d_x, real *d_y, const int N);
 void __global__ reduce_cp(const real *d_x, real *d_y, const int N);
+void __global__ reduce_para(const real *d_x, real *d_y, const int N);
 
 int main(void)
 {
@@ -61,28 +63,32 @@ int main(void)
     timing_gpu(h_x, d_x, N, 6);
     // printf("\nusing shuffle 2:\n");
     // timing_gpu(h_x, d_x, N, 7);
-    printf("\nusing cooperative group:\n");
-    timing_gpu(h_x, d_x, N, 8);
+    // printf("\nusing cooperative group:\n");
+    // timing_gpu(h_x, d_x, N, 8);
+    printf("\nparallelism:\n");
+    timing_gpu(h_x, d_x, N, 9);
+    printf("\nstatic:\n");
+    timing_gpu(h_x, d_x, N, 10);
 
-    printf("\nTiming GPU kernels only:\n");
-    printf("\nUsing global memory only:\n");
-    timing_gpu_kernel(h_x, d_x, N, 0);
-    printf("\nUsing static shared memory:\n");
-    timing_gpu_kernel(h_x, d_x, N, 1);
-    printf("\nUsing dynamic shared memory:\n");
-    timing_gpu_kernel(h_x, d_x, N, 2);
-    printf("\nUsing shared memory + registers:\n");
-    timing_gpu_kernel(h_x, d_x, N, 3);
-    printf("\nUsing atomic add:\n");
-    timing_gpu_kernel(h_x, d_x, N, 4);
-    printf("\nusing syncwarp:\n");
-    timing_gpu_kernel(h_x, d_x, N, 5);
-    printf("\nusing shuffle:\n");
-    timing_gpu_kernel(h_x, d_x, N, 6);
-    printf("\nusing shuffle 2:\n");
-    timing_gpu_kernel(h_x, d_x, N, 7);
-    printf("\nusing cooperative group:\n");
-    timing_gpu_kernel(h_x, d_x, N, 8);
+    // printf("\nTiming GPU kernels only:\n");
+    // printf("\nUsing global memory only:\n");
+    // timing_gpu_kernel(h_x, d_x, N, 0);
+    // printf("\nUsing static shared memory:\n");
+    // timing_gpu_kernel(h_x, d_x, N, 1);
+    // printf("\nUsing dynamic shared memory:\n");
+    // timing_gpu_kernel(h_x, d_x, N, 2);
+    // printf("\nUsing shared memory + registers:\n");
+    // timing_gpu_kernel(h_x, d_x, N, 3);
+    // printf("\nUsing atomic add:\n");
+    // timing_gpu_kernel(h_x, d_x, N, 4);
+    // printf("\nusing syncwarp:\n");
+    // timing_gpu_kernel(h_x, d_x, N, 5);
+    // printf("\nusing shuffle:\n");
+    // timing_gpu_kernel(h_x, d_x, N, 6);
+    // printf("\nusing shuffle 2:\n");
+    // timing_gpu_kernel(h_x, d_x, N, 7);
+    // printf("\nusing cooperative group:\n");
+    // timing_gpu_kernel(h_x, d_x, N, 8);
 
     free(h_x);
     CHECK(cudaFree(d_x));
@@ -383,7 +389,12 @@ void timing_gpu(real *h_x, real *d_x, const int N, const int method){
         CHECK(cudaEventRecord(start));
         cudaEventQuery(start);
 
-        sum = reduce(d_x, N, method);
+        if(method >= 9){
+            sum = reduce_1(d_x, N, method);
+        }
+        else{
+            sum = reduce(d_x, N, method);
+        }
 
         CHECK(cudaEventRecord(stop));
         CHECK(cudaEventSynchronize(stop));
@@ -539,4 +550,65 @@ real reduce(real *d_x, const int N, const int method){
     free(h_y);
     CHECK(cudaFree(d_y));
     return result;
+}
+
+void __global__ reduce_para(const real *d_x, real *d_y, const int N){
+    const unsigned FULL_MASK = 0xffffffff;
+    int tid = threadIdx.x;
+    int bid = blockIdx.x;
+    int start = bid * blockDim.x;
+    int stride = gridDim.x * blockDim.x;
+    extern __shared__ real s_y[];
+    real val = 0.0;
+    for(int idx = start + tid; idx < N; idx += stride){
+        val += d_x[idx];
+    }
+    s_y[tid] = val;
+    __syncthreads();
+
+    for(int offset = blockDim.x >> 1; offset >= 32; offset >>= 1){
+        if(tid < offset){
+            val += s_y[tid + offset];
+            s_y[tid] = val;
+        }
+        __syncthreads();
+    }
+    if(tid < 32){
+        for(int offset = 16; offset > 0; offset >>= 1){
+            val += __shfl_down_sync(FULL_MASK, val, offset);
+        }
+    }
+    if(tid == 0){
+        d_y[bid] = val;
+    }
+}
+
+const int grid_size = 10240;
+__device__ real static_y[grid_size]; 
+
+real reduce_1(real *d_x, const int N, const int method){
+    int ymem = grid_size * sizeof(real);
+    int smem = BLOCK_SIZE * sizeof(real);
+
+    real h_y[1] = {0};
+    real *d_y;
+    if(method == 9){
+        CHECK(cudaMalloc(&d_y, ymem));
+    }
+    if(method == 10){
+        CHECK(cudaGetSymbolAddress((void**)&d_y, static_y));
+    }
+
+    reduce_para<<<grid_size, BLOCK_SIZE, smem>>>(d_x, d_y, N);
+
+    smem = BLOCK_SIZE * sizeof(real);
+    reduce_para<<<1, BLOCK_SIZE, smem>>>(d_y, d_y, grid_size);
+
+    CHECK(cudaMemcpy(h_y, d_y, sizeof(real), cudaMemcpyDeviceToHost));
+    // CHECK(cudaMemcpyFromSymbol(h_y, static_y, sizeof(real)); // also ok
+    if(method == 9){
+        CHECK(cudaFree(d_y));
+    }
+
+    return h_y[0];
 }
