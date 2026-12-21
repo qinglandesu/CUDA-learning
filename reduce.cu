@@ -6,8 +6,12 @@ using namespace cooperative_groups;
 
 #ifdef USE_DP
     typedef double real;
+    #define VEC_SIZE 2
+    typedef double2 Vec;
 #else
     typedef float real;
+    #define VEC_SIZE 4
+    typedef float4 Vec;
 #endif
 
 const int NUM_REPEATS = 10;
@@ -69,6 +73,8 @@ int main(void)
     timing_gpu(h_x, d_x, N, 9);
     printf("\nstatic:\n");
     timing_gpu(h_x, d_x, N, 10);
+    printf("\nvectorized:\n");
+    timing_gpu(h_x, d_x, N, 11);
 
     // printf("\nTiming GPU kernels only:\n");
     // printf("\nUsing global memory only:\n");
@@ -583,8 +589,64 @@ void __global__ reduce_para(const real *d_x, real *d_y, const int N){
     }
 }
 
-const int grid_size = 10240;
-__device__ real static_y[grid_size]; 
+__device__ __forceinline__ real vec_sum(const Vec& v){
+#ifdef USE_DP
+    return v.x + v.y;
+#else
+    return v.x + v.y + v.z + v.w;
+#endif
+}
+__global__ void reduce_vec(const real *d_x, real *d_y, const int N){
+    const unsigned FULL_MASK = 0xffffffff;
+    int tid   = threadIdx.x;
+    int bid   = blockIdx.x;
+    int start = bid * blockDim.x;
+    int stride = gridDim.x * blockDim.x;
+    int gtid   = start + tid;
+
+    extern __shared__ real s_y[];
+    real val = 0.0;
+
+    // 向量化主循环
+    const Vec *vec_x = reinterpret_cast<const Vec*>(d_x);
+    int vec_N = N / VEC_SIZE;
+
+    for (int i = gtid; i < vec_N; i += stride){
+        Vec v = vec_x[i];
+        val += vec_sum(v);
+    }
+
+    // 尾部不足一个 Vec 的元素
+    int tail_start = vec_N * VEC_SIZE;
+    if (gtid < N - tail_start){
+        val += d_x[tail_start + gtid];
+    }
+
+    // 后续 block 内归约不变
+    s_y[tid] = val;
+    __syncthreads();
+
+    for(int offset = blockDim.x >> 1; offset >= 32; offset >>= 1){
+        if(tid < offset){
+            val += s_y[tid + offset];
+            s_y[tid] = val;
+        }
+        __syncthreads();
+    }
+
+    if(tid < 32){
+        for(int offset = 16; offset > 0; offset >>= 1){
+            val += __shfl_down_sync(FULL_MASK, val, offset);
+        }
+    }
+
+    if(tid == 0){
+        d_y[bid] = val;
+    }
+}
+
+const int grid_size = 5120;
+__device__ __align__(16) real static_y[grid_size]; 
 
 real reduce_1(real *d_x, const int N, const int method){
     int ymem = grid_size * sizeof(real);
@@ -595,14 +657,18 @@ real reduce_1(real *d_x, const int N, const int method){
     if(method == 9){
         CHECK(cudaMalloc(&d_y, ymem));
     }
-    if(method == 10){
+    if(method >= 10){
         CHECK(cudaGetSymbolAddress((void**)&d_y, static_y));
     }
 
-    reduce_para<<<grid_size, BLOCK_SIZE, smem>>>(d_x, d_y, N);
-
-    smem = BLOCK_SIZE * sizeof(real);
-    reduce_para<<<1, BLOCK_SIZE, smem>>>(d_y, d_y, grid_size);
+    if(method == 11){
+        reduce_vec<<<grid_size, BLOCK_SIZE, smem>>>(d_x, d_y, N);
+        reduce_vec<<<1, BLOCK_SIZE, smem>>>(d_y, d_y, grid_size);
+    }
+    else{
+        reduce_para<<<grid_size, BLOCK_SIZE, smem>>>(d_x, d_y, N);
+        reduce_para<<<1, BLOCK_SIZE, smem>>>(d_y, d_y, grid_size);
+    }
 
     CHECK(cudaMemcpy(h_y, d_y, sizeof(real), cudaMemcpyDeviceToHost));
     // CHECK(cudaMemcpyFromSymbol(h_y, static_y, sizeof(real)); // also ok
