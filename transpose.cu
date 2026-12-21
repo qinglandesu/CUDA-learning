@@ -1,4 +1,4 @@
-#include <stdio.h>
+﻿#include <stdio.h>
 #include <math.h>
 #include "error.cuh"
 
@@ -17,6 +17,7 @@ __global__ void transpose2(const real *A, real *B, const int N);
 __global__ void transpose3(const real *A, real *B, const int N);
 __global__ void transpose_shared1(const real *A, real *B, const int N);
 __global__ void transpose_shared2(const real *A, real *B, const int N);
+__global__ void transpose_shared3(const real *A, real *B, const int N);
 void timing(const real *d_A, real *d_B, const int N, const int task);
 void print_matrix(const int N, const real *A);
 void check_copy(const real *A, const real *B, const int N);
@@ -73,8 +74,14 @@ int main(int argc, char **argv)
     CHECK(cudaMemcpy(h_B, d_B, M, cudaMemcpyDeviceToHost));
     check_transpose(h_A, h_B, N);
 
-    printf("\ntranspose without shared memory bank conflict:\n");
+    printf("\ntranspose with shared memory padding:\n");
     timing(d_A, d_B, N, 5);
+    CHECK(cudaMemcpy(h_B, d_B, M, cudaMemcpyDeviceToHost));
+    check_transpose(h_A, h_B, N);
+
+    printf("\ntranspose with shared memory XOR swizzle:\n");
+    CHECK(cudaMemset(d_B, 0, M));
+    timing(d_A, d_B, N, 6);
     CHECK(cudaMemcpy(h_B, d_B, M, cudaMemcpyDeviceToHost));
     check_transpose(h_A, h_B, N);
 
@@ -174,6 +181,9 @@ void timing(const real *d_A, real *d_B, const int N, const int task){
                 break;
             case 5:
                 transpose_shared2<<<grid_size, block_size>>>(d_A, d_B, N);
+                break;
+            case 6:
+                transpose_shared3<<<grid_size, block_size>>>(d_A, d_B, N);
                 break;
             default:
                 printf("Error: wrong task\n");
@@ -289,5 +299,24 @@ __global__ void transpose_shared2(const real *A, real *B, const int N){
     idx = ny * N + nx;
     if(nx < N && ny < N){
         B[idx] = S[tidx][tidy];
+    }
+}
+
+__global__ void transpose_shared3(const real *A, real *B, const int N){
+    // swizzle：逻辑位置 (row, col) 存在 S[row][col ^ row]，无需 padding。
+    __shared__ real S[TILE_DIM][TILE_DIM];
+    const int bx = blockIdx.x * blockDim.x;
+    const int by = blockIdx.y * blockDim.y;
+    const int tidx = threadIdx.x;
+    const int tidy = threadIdx.y;
+    const int col = tidx ^ tidy;  // 交换行列后，tidy ^ tidx 仍是同一个物理列
+
+    if (bx + tidx < N && by + tidy < N){
+        S[tidy][col] = A[(by + tidy) * N + bx + tidx];
+    }
+    __syncthreads();
+
+    if (by + tidx < N && bx + tidy < N){
+        B[(bx + tidy) * N + by + tidx] = S[tidx][col];
     }
 }
